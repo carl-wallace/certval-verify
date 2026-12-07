@@ -63,15 +63,33 @@ struct Args {
     #[arg(short, long)]
     chain: Vec<String>,
 
+    /// Fetch the CA certificates named in AIA and SIA extensions while building, for paths
+    /// through intermediates neither the store nor --chain supplies
+    #[arg(long)]
+    fetch: bool,
+
     /// List the store ids this binary provides, then exit
     #[arg(long)]
     list_stores: bool,
+
+    /// log4rs YAML file configuring logging (settings/log.yaml is an example). Without it, RUST_LOG
+    /// filters what is logged to stderr
+    #[arg(short, long)]
+    logging_config: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    env_logger::init();
     let args = Args::parse();
+    match &args.logging_config {
+        Some(file) => {
+            if let Err(e) = log4rs::init_file(file, Default::default()) {
+                eprintln!("failed to configure logging from {file}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        None => env_logger::init(),
+    }
 
     if args.list_stores {
         for provider in providers() {
@@ -130,44 +148,60 @@ fn settings(args: &Args) -> Result<CertificationPathSettings> {
     Ok(read_settings(&args.settings)?)
 }
 
-/// The PkiEnvironment for the named store: its anchors and CA store from the linked provider
-/// crates, plus any --chain certificates. Also returns whether the store carries anchors alone.
+/// The PkiEnvironment for the named store: its anchors from the linked provider crates, and one
+/// certificate source holding the store's CA certificates and any --chain certificates. Also
+/// returns whether the store carries anchors alone.
 fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvironment, bool)> {
     let mut pe = PkiEnvironment::default();
+
+    // The platform's crypto is registered first, so it answers first. Whatever it declines, such as
+    // an algorithm it does not support, falls through to certval's software implementations, which
+    // populate_5280_pki_environment registers.
+    #[cfg(target_os = "macos")]
+    let platform = certval_security_framework::SecurityFrameworkCrypto::new();
+    #[cfg(target_os = "windows")]
+    let platform = certval_cng::CngCrypto::new();
+    #[cfg(target_os = "linux")]
+    let platform = certval_openssl::OpenSslCrypto::new();
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        pe.add_calculate_hash_callback(platform);
+        pe.add_verify_signature_message_callback(platform);
+        pe.add_verify_signature_digest_callback(platform);
+    }
     pe.populate_5280_pki_environment();
 
-    // Anchors and the CA store both come from the linked provider crates, so this call touches
-    // neither the filesystem nor the network. Where the community publishes enough to build one,
-    // the CA store also contains the partial paths among its certificates, which is what lets the
-    // builder assemble candidate paths offline.
-    let Some(entry) = providers()
-        .iter()
-        .flat_map(|p| p.entries())
-        .find(|e| e.id == args.store)
-    else {
-        return Err(format!(
-            "unknown store id {}; --list-stores prints the ids this binary contains",
-            args.store
-        )
-        .into());
-    };
-    let anchors_only = entry.cert_store_cbor.is_none();
+    // Anchors and CA stores both come from the linked provider crates, so this touches neither the
+    // filesystem nor the network. The store's anchors are registered and its CA certificates go into
+    // the environment's one certificate source, which a store of anchors alone leaves unset.
+    match prepare_certval_environment(&providers(), &mut pe, &args.store) {
+        Err(certval::Error::Unrecognized) => {
+            return Err(format!(
+                "unknown store id {}; --list-stores prints the ids this binary contains",
+                args.store
+            )
+            .into())
+        }
+        r => r?,
+    }
+    let anchors_only = pe.certificate_source().is_none();
 
-    prepare_certval_environment(&providers(), &mut pe, &args.store)?;
-
-    // Certificates named on the command line, for a store that ships anchors alone or a path that
-    // runs through an intermediate the store predates.
+    // --chain certificates join that source rather than going into one of their own: each source
+    // builds paths among its own certificates only, so a path through a --chain certificate and a
+    // store certificate is found only when both are in one, and dynamic building adds what it
+    // fetches to the one source it is given. Anything added means finding the partial paths again,
+    // over everything.
     if !args.chain.is_empty() {
-        let mut cert_source = CertSource::new();
+        let mut source = pe.take_certificate_source().unwrap_or_default();
         for filename in &args.chain {
-            cert_source.push(CertFile {
+            source.push(CertFile {
                 filename: filename.clone(),
                 bytes: read_cert(filename)?,
             });
         }
-        cert_source.initialize(cps)?;
-        cert_source.find_all_partial_paths(&pe, cps);
-        pe.add_certificate_source(Box::new(cert_source));
+        source.initialize(cps)?;
+        source.find_all_partial_paths(&pe, cps);
+        pe.set_certificate_source(source);
     }
 
     Ok((pe, anchors_only))
@@ -177,59 +211,65 @@ fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvir
 async fn validate(args: &Args, target: &str) -> Result<bool> {
     let cps = settings(args)?;
     let toi = cps.get_time_of_interest();
-    let (pe, anchors_only) = environment(args, &cps)?;
+    let (mut pe, anchors_only) = environment(args, &cps)?;
 
     let mut target_cert = PDVCertificate::try_from(read_cert(target)?.as_slice())?;
     target_cert.parse_extensions(EXTS_OF_INTEREST);
 
-    // A threshold of 0 collects every path the sources can assemble rather than stopping at the
-    // first. More than one is the normal case in a cross-certified community, and they do not all
-    // reach the same verdict.
-    let mut paths = vec![];
-    match pe.get_paths_for_target(&target_cert, &mut paths, 0, toi) {
-        Ok(()) => {}
-        // No certificate source at all: an anchors-only store and no --chain. certval reports that
-        // as an error, but it is the same outcome as a source that found nothing.
-        Err(certval::Error::Unrecognized) => {}
-        Err(certval::Error::PathValidation(
-            PathValidationStatus::InvalidNotAfterDate | PathValidationStatus::InvalidNotBeforeDate,
-        )) => {
-            println!("Target is not valid at the time of interest ({toi})");
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    // Every path the sources can assemble rather than the first that validates. More than one is
+    // the normal case in a cross-certified community, and they do not all reach the same verdict.
+    // With --fetch, fetching goes on until a fetch turns up nothing new, rather than stopping at
+    // the first valid path.
+    //
+    // Revocation is checked for each path that validates, when the settings ask for it, and is the
+    // other reason this binary has an async runtime: status comes from CRLs and OCSP responders over
+    // the network.
+    let outcome = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        build_and_validate(&mut pe, &cps, &target_cert, StopAt::Exhausted, &mut fetcher).await
+    } else {
+        build_and_validate(
+            &mut pe,
+            &cps,
+            &target_cert,
+            StopAt::Exhausted,
+            &mut NoFetcher,
+        )
+        .await
+    };
+
+    if args.fetch {
+        let summary = &outcome.summary;
+        println!(
+            "fetched {} URI(s) over {} pass(es), adding {} certificate(s); stopped: {:?}",
+            summary.uris_requested, summary.attempts, summary.certificates_added, summary.stop
+        );
     }
-    if paths.is_empty() {
+    if let Some(e) = &outcome.target_rejected {
+        println!("Target rejected at the time of interest ({toi}): {e}");
+        return Ok(false);
+    }
+    if outcome.tried.is_empty() {
         println!("No candidate paths to an anchor in {}", args.store);
-        if anchors_only && args.chain.is_empty() {
+        if anchors_only && args.chain.is_empty() && !args.fetch {
             println!(
-                "{} carries anchors only; name intermediate CA certificates with --chain",
+                "{} carries anchors only; name intermediate CA certificates with --chain, or use --fetch",
                 args.store
             );
         }
         return Ok(false);
     }
 
-    let mut any_valid = false;
-    for (i, path) in paths.iter_mut().enumerate() {
-        let mut cpr = CertificationPathResults::new();
-        let result = validate_path_rfc5280(&pe, &cps, path, &mut cpr);
-
-        // A no-op unless the settings turned revocation checking on, and the reason this binary
-        // has an async runtime at all: status comes from CRLs and OCSP responders over the network.
-        if result.is_ok() {
-            let _ = check_revocation(&pe, &cps, path, &mut cpr).await;
-        }
-
-        let status = cpr
+    for (i, tried) in outcome.tried.iter().enumerate() {
+        let status = tried
+            .results
             .get_validation_status()
             .map(|s| format!("{s:?}"))
-            .unwrap_or_else(|| format!("{result:?}"));
+            .unwrap_or_else(|| format!("{:?}", tried.outcome));
         println!("path {i}: {status}");
-        print_path(path);
-        any_valid |= cpr.get_validation_status() == Some(PathValidationStatus::Valid);
+        print_path(&tried.path);
     }
-    Ok(any_valid)
+    Ok(outcome.is_valid())
 }
 
 /// Verifies a SignedData's signatures and validates each signer's certificate against the named

@@ -1,0 +1,21 @@
+# Logging for certval-verify --logging-config. Everything at info goes to stderr; set the root level
+# to debug for more detail, raise or lower a logger's level, or add a file appender, as needed. With
+# this file, RUST_LOG is not read.
+appenders:
+  stderr:
+    kind: console
+    target: stderr
+    encoder:
+      pattern: "{l} {t} - {m}{n}"
+root:
+  level: info
+  appenders:
+    - stderr
+loggers:
+  # The HTTP stack is noisy at debug; turn these up to see fetching in detail.
+  hyper:
+    level: off
+  hyper_util:
+    level: off
+  reqwest:
+    level: off

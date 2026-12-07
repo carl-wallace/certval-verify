@@ -15,16 +15,27 @@ description = "Validate a certificate with certval against a trust store the bin
 [workspace]
 
 [dependencies]
-certval = { version = "0.2.0-rc.3", features = ["remote", "rsa"] }
+certval = { version = "0.2.0-rc.5", features = ["remote", "rsa"] }
 certval-cms = "0.1.0-rc.1"
-certval_stores_core = "0.1.0-rc.1"
-certval_stores_fpki = "1.0.0-rc.4"
-certval_stores_webpki_root_certs = "1.0.0-rc.1"
+certval_stores_core = "0.1.0-rc.2"
+certval_stores_fpki = "1.0.0-rc.7"
+certval_stores_webpki_root_certs = "1.0.0-rc.2"
 
 clap = { version = "4", features = ["derive"] }
 # Pinned to the release certval-cms is built against, so the ContentInfo types are the same.
 cms = "=0.3.0-rc.2"
 der = "0.8"
 env_logger = "0.11"
+log4rs = "1.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 x509-cert = "0.3"
+
+# The platform's crypto, consulted ahead of certval's software implementations.
+[target.'cfg(target_os = "macos")'.dependencies]
+certval-security-framework = "0.1.0-rc.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+certval-cng = "0.1.0-rc.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+certval-openssl = "0.1.0-rc.1"
