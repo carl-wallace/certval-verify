@@ -11,14 +11,15 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
-use der::{Decode, DecodePem, Encode};
+use clap::{ArgGroup, Parser};
+use der::Decode;
 use x509_cert::certificate::{CertificateInner, Raw};
 
 use certval::*;
-use certval_cms::{CmsEnvironment, SignerPolicy, Vetting};
+use certval_cms::{signer_matches, CmsEnvironment, SignerCertificateSource, SignerPolicy, Vetting};
 use certval_stores_core::{prepare_certval_environment, TrustStoreProvider};
 use cms::content_info::ContentInfo;
+use cms::signed_data::SignerIdentifier;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,43 +36,70 @@ fn providers() -> Vec<&'static dyn TrustStoreProvider> {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Validate a certificate against a trust store compiled into this binary"
+    about = "Validate a certificate against a trust store compiled into this binary",
+    group(ArgGroup::new("mode").required(true).args(["target", "signed", "list_stores"]))
 )]
 struct Args {
     /// Certificate to validate, DER or PEM
-    #[arg(short, long, conflicts_with = "signed")]
+    #[arg(short, long, help_heading = "Certificate validation")]
     target: Option<String>,
 
     /// CMS SignedData to verify, DER or PEM; each signer's certificate is validated as --target
     /// would be
-    #[arg(long)]
+    #[arg(long, help_heading = "SignedData verification")]
     signed: Option<String>,
 
     /// The content of a detached --signed message
-    #[arg(long, requires = "signed")]
+    // `requires` alone is not enough: clap waives a requirement on an argument that conflicts with
+    // one present, and the mode group makes --signed conflict with --target and --list-stores.
+    #[arg(
+        long,
+        requires = "signed",
+        conflicts_with_all = ["target", "list_stores"],
+        help_heading = "SignedData verification"
+    )]
     content: Option<String>,
 
     /// Store id to validate against; see --list-stores
-    #[arg(short, long, default_value = certval_stores_fpki::FPKI)]
+    #[arg(short, long, default_value = certval_stores_fpki::FPKI, help_heading = "Common")]
     store: String,
 
     /// JSON-formatted certification path validation settings
-    #[arg(long)]
+    #[arg(long, help_heading = "Common")]
     settings: Option<String>,
 
-    /// Intermediate CA certificate to consider, DER or PEM; repeatable
-    #[arg(short, long)]
+    /// Certificate to consider, DER or PEM: an intermediate CA for path building, or a signer's
+    /// certificate a --signed message does not carry; repeatable
+    #[arg(short, long, help_heading = "Common")]
     chain: Vec<String>,
+
+    /// Fetch the CA certificates named in AIA and SIA extensions while building, for paths
+    /// through intermediates neither the store nor --chain supplies
+    #[arg(long, help_heading = "Common")]
+    fetch: bool,
 
     /// List the store ids this binary provides, then exit
     #[arg(long)]
     list_stores: bool,
+
+    /// log4rs YAML file configuring logging (settings/log.yaml is an example). Without it, RUST_LOG
+    /// filters what is logged to stderr
+    #[arg(short, long, help_heading = "Common")]
+    logging_config: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    env_logger::init();
     let args = Args::parse();
+    match &args.logging_config {
+        Some(file) => {
+            if let Err(e) = log4rs::init_file(file, Default::default()) {
+                eprintln!("failed to configure logging from {file}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        None => env_logger::init(),
+    }
 
     if args.list_stores {
         for provider in providers() {
@@ -93,11 +121,10 @@ async fn main() -> ExitCode {
 
     let result = match (&args.target, &args.signed) {
         (Some(target), None) => validate(&args, target).await,
-        (None, Some(signed)) => verify_signed(&args, signed),
-        _ => {
-            eprintln!("--target or --signed is required unless --list-stores is given");
-            return ExitCode::FAILURE;
-        }
+        (None, Some(signed)) => verify_signed(&args, signed).await,
+        _ => unreachable!(
+            "the required mode group admits exactly one of --target, --signed and --list-stores"
+        ),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -130,44 +157,64 @@ fn settings(args: &Args) -> Result<CertificationPathSettings> {
     Ok(read_settings(&args.settings)?)
 }
 
-/// The PkiEnvironment for the named store: its anchors and CA store from the linked provider
-/// crates, plus any --chain certificates. Also returns whether the store carries anchors alone.
+/// The PkiEnvironment for the named store: its anchors from the linked provider crates, and one
+/// certificate source holding the store's CA certificates and any --chain certificates. Also
+/// returns whether the store carries anchors alone.
 fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvironment, bool)> {
     let mut pe = PkiEnvironment::default();
+
+    // The platform's crypto is registered first, so it answers first. Whatever it declines, such as
+    // an algorithm it does not support, falls through to certval's software implementations, which
+    // populate_5280_pki_environment registers.
+    #[cfg(target_os = "macos")]
+    let platform = certval_security_framework::SecurityFrameworkCrypto::new();
+    #[cfg(target_os = "windows")]
+    let platform = certval_cng::CngCrypto::new();
+    #[cfg(target_os = "linux")]
+    let platform = certval_openssl::OpenSslCrypto::new();
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        pe.add_calculate_hash_callback(platform);
+        pe.add_verify_signature_message_callback(platform);
+        pe.add_verify_signature_digest_callback(platform);
+    }
     pe.populate_5280_pki_environment();
 
-    // Anchors and the CA store both come from the linked provider crates, so this call touches
-    // neither the filesystem nor the network. Where the community publishes enough to build one,
-    // the CA store also contains the partial paths among its certificates, which is what lets the
-    // builder assemble candidate paths offline.
-    let Some(entry) = providers()
-        .iter()
-        .flat_map(|p| p.entries())
-        .find(|e| e.id == args.store)
-    else {
-        return Err(format!(
-            "unknown store id {}; --list-stores prints the ids this binary contains",
-            args.store
-        )
-        .into());
-    };
-    let anchors_only = entry.cert_store_cbor.is_none();
+    // Anchors and CA stores both come from the linked provider crates, so this touches neither the
+    // filesystem nor the network. The store's anchors are registered and its CA certificates go into
+    // the environment's one certificate source, which a store of anchors alone leaves unset.
+    match prepare_certval_environment(&providers(), &mut pe, &args.store) {
+        Err(certval::Error::Unrecognized) => {
+            return Err(format!(
+                "unknown store id {}; --list-stores prints the ids this binary contains",
+                args.store
+            )
+            .into())
+        }
+        r => r?,
+    }
+    let anchors_only = pe.certificate_source().is_none();
 
-    prepare_certval_environment(&providers(), &mut pe, &args.store)?;
-
-    // Certificates named on the command line, for a store that ships anchors alone or a path that
-    // runs through an intermediate the store predates.
-    if !args.chain.is_empty() {
-        let mut cert_source = CertSource::new();
+    // --chain certificates join that source rather than going into one of their own: each source
+    // builds paths among its own certificates only, so a path through a --chain certificate and a
+    // store certificate is found only when both are in one, and dynamic building adds what it
+    // fetches to the one source it is given. Anything added means finding the partial paths again,
+    // over everything.
+    //
+    // --fetch needs that source too, even when there is nothing to put in it yet: with a store of
+    // anchors alone and no --chain there would be none, and dynamic building, finding nowhere to
+    // add what it fetches, would fetch nothing.
+    if !args.chain.is_empty() || (args.fetch && anchors_only) {
+        let mut source = pe.take_certificate_source().unwrap_or_default();
         for filename in &args.chain {
-            cert_source.push(CertFile {
+            source.push(CertFile {
                 filename: filename.clone(),
                 bytes: read_cert(filename)?,
             });
         }
-        cert_source.initialize(cps)?;
-        cert_source.find_all_partial_paths(&pe, cps);
-        pe.add_certificate_source(Box::new(cert_source));
+        source.initialize(cps)?;
+        source.find_all_partial_paths(&pe, cps);
+        pe.set_certificate_source(source);
     }
 
     Ok((pe, anchors_only))
@@ -177,59 +224,65 @@ fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvir
 async fn validate(args: &Args, target: &str) -> Result<bool> {
     let cps = settings(args)?;
     let toi = cps.get_time_of_interest();
-    let (pe, anchors_only) = environment(args, &cps)?;
+    let (mut pe, anchors_only) = environment(args, &cps)?;
 
     let mut target_cert = PDVCertificate::try_from(read_cert(target)?.as_slice())?;
     target_cert.parse_extensions(EXTS_OF_INTEREST);
 
-    // A threshold of 0 collects every path the sources can assemble rather than stopping at the
-    // first. More than one is the normal case in a cross-certified community, and they do not all
-    // reach the same verdict.
-    let mut paths = vec![];
-    match pe.get_paths_for_target(&target_cert, &mut paths, 0, toi) {
-        Ok(()) => {}
-        // No certificate source at all: an anchors-only store and no --chain. certval reports that
-        // as an error, but it is the same outcome as a source that found nothing.
-        Err(certval::Error::Unrecognized) => {}
-        Err(certval::Error::PathValidation(
-            PathValidationStatus::InvalidNotAfterDate | PathValidationStatus::InvalidNotBeforeDate,
-        )) => {
-            println!("Target is not valid at the time of interest ({toi})");
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    // Every path the sources can assemble rather than the first that validates. More than one is
+    // the normal case in a cross-certified community, and they do not all reach the same verdict.
+    // With --fetch, fetching goes on until a fetch turns up nothing new, rather than stopping at
+    // the first valid path.
+    //
+    // Revocation is checked for each path that validates, when the settings ask for it, and is the
+    // other reason this binary has an async runtime: status comes from CRLs and OCSP responders over
+    // the network.
+    let outcome = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        build_and_validate(&mut pe, &cps, &target_cert, StopAt::Exhausted, &mut fetcher).await
+    } else {
+        build_and_validate(
+            &mut pe,
+            &cps,
+            &target_cert,
+            StopAt::Exhausted,
+            &mut NoFetcher,
+        )
+        .await
+    };
+
+    if args.fetch {
+        let summary = &outcome.summary;
+        println!(
+            "fetched {} URI(s) over {} pass(es), adding {} certificate(s); stopped: {:?}",
+            summary.uris_requested, summary.attempts, summary.certificates_added, summary.stop
+        );
     }
-    if paths.is_empty() {
+    if let Some(e) = &outcome.target_rejected {
+        println!("Target rejected at the time of interest ({toi}): {e}");
+        return Ok(false);
+    }
+    if outcome.tried.is_empty() {
         println!("No candidate paths to an anchor in {}", args.store);
-        if anchors_only && args.chain.is_empty() {
+        if anchors_only && args.chain.is_empty() && !args.fetch {
             println!(
-                "{} carries anchors only; name intermediate CA certificates with --chain",
+                "{} carries anchors only; name intermediate CA certificates with --chain, or use --fetch",
                 args.store
             );
         }
         return Ok(false);
     }
 
-    let mut any_valid = false;
-    for (i, path) in paths.iter_mut().enumerate() {
-        let mut cpr = CertificationPathResults::new();
-        let result = validate_path_rfc5280(&pe, &cps, path, &mut cpr);
-
-        // A no-op unless the settings turned revocation checking on, and the reason this binary
-        // has an async runtime at all: status comes from CRLs and OCSP responders over the network.
-        if result.is_ok() {
-            let _ = check_revocation(&pe, &cps, path, &mut cpr).await;
-        }
-
-        let status = cpr
+    for (i, tried) in outcome.tried.iter().enumerate() {
+        let status = tried
+            .results
             .get_validation_status()
             .map(|s| format!("{s:?}"))
-            .unwrap_or_else(|| format!("{result:?}"));
+            .unwrap_or_else(|| format!("{:?}", tried.outcome));
         println!("path {i}: {status}");
-        print_path(path);
-        any_valid |= cpr.get_validation_status() == Some(PathValidationStatus::Valid);
+        print_path(&tried.path);
     }
-    Ok(any_valid)
+    Ok(outcome.is_valid())
 }
 
 /// Verifies a SignedData's signatures and validates each signer's certificate against the named
@@ -237,23 +290,56 @@ async fn validate(args: &Args, target: &str) -> Result<bool> {
 ///
 /// certval-cms does the CMS side: the message digest and content type attributes, each signature,
 /// and, because settings are passed, a path from each signer's certificate to an anchor, with the
-/// certificate permitting signing. The PkiEnvironment is the one --target uses, shared with the
-/// CmsEnvironment, so the store decides whom the message can be trusted from.
-fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
+/// certificate permitting signing. The PkiEnvironment is the one --target uses, held by the
+/// CmsEnvironment, so the store decides whom the message can be trusted from. Paths are built as for
+/// --target: issuers are fetched with --fetch, and revocation is checked over the network as the
+/// settings ask.
+async fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
     let cps = settings(args)?;
     let (pe, _) = environment(args, &cps)?;
     let mut env = CmsEnvironment::new();
     env.set_pki_environment(Arc::new(pe));
+    // --chain certificates are also where a signer's certificate is found when the message does
+    // not carry it, as when it was signed with its certificates left out.
+    if !args.chain.is_empty() {
+        let certificates = args
+            .chain
+            .iter()
+            .map(|filename| Ok(x509_cert::Certificate::from_der(&read_cert(filename)?)?))
+            .collect::<Result<Vec<_>>>()?;
+        env.add_signer_certificate_source(ChainCertificates(certificates));
+    }
 
-    let content_info = ContentInfo::from_der(&read_der(signed)?)?;
-    let detached = args.content.as_ref().map(std::fs::read).transpose()?;
+    let bytes =
+        get_file_as_byte_vec_pem(Path::new(signed)).map_err(|e| format!("{signed}: {e}"))?;
+    let content_info = ContentInfo::from_der(&bytes).map_err(|e| format!("{signed}: {e}"))?;
+    let detached = args
+        .content
+        .as_ref()
+        .map(|content| std::fs::read(content).map_err(|e| format!("{content}: {e}")))
+        .transpose()?;
 
-    let verified = match env.verify_signed_data(
-        &content_info,
-        detached.as_deref(),
-        Some(&cps),
-        SignerPolicy::All,
-    ) {
+    let verification = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            Some(&cps),
+            SignerPolicy::AllMustVerify,
+            &mut fetcher,
+        )
+        .await
+    } else {
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            Some(&cps),
+            SignerPolicy::AllMustVerify,
+            &mut NoFetcher,
+        )
+        .await
+    };
+    let verified = match verification {
         Ok(verified) => verified,
         Err(e) => {
             println!("not verified: {e}");
@@ -265,7 +351,7 @@ fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
         verified.content.len(),
         verified.content_type
     );
-    for (i, signer) in verified.signers.iter().enumerate() {
+    for (i, signer) in verified.verified_signers.iter().enumerate() {
         let status = match &signer.vetting {
             Vetting::Validated(cpr) => cpr
                 .get_validation_status()
@@ -298,29 +384,31 @@ fn print_path(path: &CertificationPath) {
     );
 }
 
-/// Reads a file as DER, converting from PEM when that is what the file holds.
-fn read_der(filename: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(filename)?;
-    if bytes.starts_with(b"-----BEGIN") {
-        Ok(der::pem::decode_vec(&bytes)?.1)
-    } else {
-        Ok(bytes)
+/// The --chain certificates as a source of signers' certificates.
+struct ChainCertificates(Vec<x509_cert::Certificate>);
+
+impl SignerCertificateSource for ChainCertificates {
+    fn find_signer_certificate(
+        &self,
+        _env: &CmsEnvironment,
+        sid: &SignerIdentifier,
+    ) -> certval_cms::Result<Option<x509_cert::Certificate>> {
+        Ok(self
+            .0
+            .iter()
+            .find(|cert| signer_matches(sid, cert))
+            .cloned())
     }
 }
 
 /// Reads a certificate file as DER, converting from PEM when that is what the file holds.
 ///
-/// Decoded under the `Raw` profile so the bytes that go back out are the bytes that came in:
-/// signatures are over the encoding as issued, and a re-encoding under a stricter profile is not
-/// guaranteed to reproduce it.
+/// The bytes returned are those certval read, never a re-encoding: signatures are over the encoding
+/// as issued. They are decoded and dropped, under the permissive `Raw` profile, to reject a file
+/// that is not a certificate here, where the filename is still at hand to name in the error.
 fn read_cert(filename: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(filename)?;
-    if bytes.starts_with(b"-----BEGIN") {
-        Ok(CertificateInner::<Raw>::from_pem(&bytes)?.to_der()?)
-    } else {
-        // Decoded and dropped to reject a file that is not a certificate here, where the filename
-        // is still at hand to name in the error.
-        CertificateInner::<Raw>::from_der(&bytes)?;
-        Ok(bytes)
-    }
+    let bytes =
+        get_file_as_byte_vec_pem(Path::new(filename)).map_err(|e| format!("{filename}: {e}"))?;
+    CertificateInner::<Raw>::from_der(&bytes).map_err(|e| format!("{filename}: {e}"))?;
+    Ok(bytes)
 }
