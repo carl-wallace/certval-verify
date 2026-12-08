@@ -11,14 +11,15 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
-use der::{Decode, DecodePem, Encode};
+use clap::{ArgGroup, Parser};
+use der::Decode;
 use x509_cert::certificate::{CertificateInner, Raw};
 
 use certval::*;
-use certval_cms::{CmsEnvironment, SignerPolicy, Vetting};
+use certval_cms::{signer_matches, CmsEnvironment, SignerCertificateSource, SignerPolicy, Vetting};
 use certval_stores_core::{prepare_certval_environment, TrustStoreProvider};
 use cms::content_info::ContentInfo;
+use cms::signed_data::SignerIdentifier;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,37 +36,46 @@ fn providers() -> Vec<&'static dyn TrustStoreProvider> {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Validate a certificate against a trust store compiled into this binary"
+    about = "Validate a certificate against a trust store compiled into this binary",
+    group(ArgGroup::new("mode").required(true).args(["target", "signed", "list_stores"]))
 )]
 struct Args {
     /// Certificate to validate, DER or PEM
-    #[arg(short, long, conflicts_with = "signed")]
+    #[arg(short, long, help_heading = "Certificate validation")]
     target: Option<String>,
 
     /// CMS SignedData to verify, DER or PEM; each signer's certificate is validated as --target
     /// would be
-    #[arg(long)]
+    #[arg(long, help_heading = "SignedData verification")]
     signed: Option<String>,
 
     /// The content of a detached --signed message
-    #[arg(long, requires = "signed")]
+    // `requires` alone is not enough: clap waives a requirement on an argument that conflicts with
+    // one present, and the mode group makes --signed conflict with --target and --list-stores.
+    #[arg(
+        long,
+        requires = "signed",
+        conflicts_with_all = ["target", "list_stores"],
+        help_heading = "SignedData verification"
+    )]
     content: Option<String>,
 
     /// Store id to validate against; see --list-stores
-    #[arg(short, long, default_value = certval_stores_fpki::FPKI)]
+    #[arg(short, long, default_value = certval_stores_fpki::FPKI, help_heading = "Common")]
     store: String,
 
     /// JSON-formatted certification path validation settings
-    #[arg(long)]
+    #[arg(long, help_heading = "Common")]
     settings: Option<String>,
 
-    /// Intermediate CA certificate to consider, DER or PEM; repeatable
-    #[arg(short, long)]
+    /// Certificate to consider, DER or PEM: an intermediate CA for path building, or a signer's
+    /// certificate a --signed message does not carry; repeatable
+    #[arg(short, long, help_heading = "Common")]
     chain: Vec<String>,
 
     /// Fetch the CA certificates named in AIA and SIA extensions while building, for paths
     /// through intermediates neither the store nor --chain supplies
-    #[arg(long)]
+    #[arg(long, help_heading = "Common")]
     fetch: bool,
 
     /// List the store ids this binary provides, then exit
@@ -74,7 +84,7 @@ struct Args {
 
     /// log4rs YAML file configuring logging (settings/log.yaml is an example). Without it, RUST_LOG
     /// filters what is logged to stderr
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Common")]
     logging_config: Option<String>,
 }
 
@@ -111,11 +121,10 @@ async fn main() -> ExitCode {
 
     let result = match (&args.target, &args.signed) {
         (Some(target), None) => validate(&args, target).await,
-        (None, Some(signed)) => verify_signed(&args, signed),
-        _ => {
-            eprintln!("--target or --signed is required unless --list-stores is given");
-            return ExitCode::FAILURE;
-        }
+        (None, Some(signed)) => verify_signed(&args, signed).await,
+        _ => unreachable!(
+            "the required mode group admits exactly one of --target, --signed and --list-stores"
+        ),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -191,7 +200,11 @@ fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvir
     // store certificate is found only when both are in one, and dynamic building adds what it
     // fetches to the one source it is given. Anything added means finding the partial paths again,
     // over everything.
-    if !args.chain.is_empty() {
+    //
+    // --fetch needs that source too, even when there is nothing to put in it yet: with a store of
+    // anchors alone and no --chain there would be none, and dynamic building, finding nowhere to
+    // add what it fetches, would fetch nothing.
+    if !args.chain.is_empty() || (args.fetch && anchors_only) {
         let mut source = pe.take_certificate_source().unwrap_or_default();
         for filename in &args.chain {
             source.push(CertFile {
@@ -277,23 +290,56 @@ async fn validate(args: &Args, target: &str) -> Result<bool> {
 ///
 /// certval-cms does the CMS side: the message digest and content type attributes, each signature,
 /// and, because settings are passed, a path from each signer's certificate to an anchor, with the
-/// certificate permitting signing. The PkiEnvironment is the one --target uses, shared with the
-/// CmsEnvironment, so the store decides whom the message can be trusted from.
-fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
+/// certificate permitting signing. The PkiEnvironment is the one --target uses, held by the
+/// CmsEnvironment, so the store decides whom the message can be trusted from. Paths are built as for
+/// --target: issuers are fetched with --fetch, and revocation is checked over the network as the
+/// settings ask.
+async fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
     let cps = settings(args)?;
     let (pe, _) = environment(args, &cps)?;
     let mut env = CmsEnvironment::new();
     env.set_pki_environment(Arc::new(pe));
+    // --chain certificates are also where a signer's certificate is found when the message does
+    // not carry it, as when it was signed with its certificates left out.
+    if !args.chain.is_empty() {
+        let certificates = args
+            .chain
+            .iter()
+            .map(|filename| Ok(x509_cert::Certificate::from_der(&read_cert(filename)?)?))
+            .collect::<Result<Vec<_>>>()?;
+        env.add_signer_certificate_source(ChainCertificates(certificates));
+    }
 
-    let content_info = ContentInfo::from_der(&read_der(signed)?)?;
-    let detached = args.content.as_ref().map(std::fs::read).transpose()?;
+    let bytes =
+        get_file_as_byte_vec_pem(Path::new(signed)).map_err(|e| format!("{signed}: {e}"))?;
+    let content_info = ContentInfo::from_der(&bytes).map_err(|e| format!("{signed}: {e}"))?;
+    let detached = args
+        .content
+        .as_ref()
+        .map(|content| std::fs::read(content).map_err(|e| format!("{content}: {e}")))
+        .transpose()?;
 
-    let verified = match env.verify_signed_data(
-        &content_info,
-        detached.as_deref(),
-        Some(&cps),
-        SignerPolicy::All,
-    ) {
+    let verification = if args.fetch {
+        let mut fetcher = HttpCertificateFetcher::new(&cps);
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            Some(&cps),
+            SignerPolicy::AllMustVerify,
+            &mut fetcher,
+        )
+        .await
+    } else {
+        env.verify_signed_data_async(
+            &content_info,
+            detached.as_deref(),
+            Some(&cps),
+            SignerPolicy::AllMustVerify,
+            &mut NoFetcher,
+        )
+        .await
+    };
+    let verified = match verification {
         Ok(verified) => verified,
         Err(e) => {
             println!("not verified: {e}");
@@ -305,7 +351,7 @@ fn verify_signed(args: &Args, signed: &str) -> Result<bool> {
         verified.content.len(),
         verified.content_type
     );
-    for (i, signer) in verified.signers.iter().enumerate() {
+    for (i, signer) in verified.verified_signers.iter().enumerate() {
         let status = match &signer.vetting {
             Vetting::Validated(cpr) => cpr
                 .get_validation_status()
@@ -338,29 +384,31 @@ fn print_path(path: &CertificationPath) {
     );
 }
 
-/// Reads a file as DER, converting from PEM when that is what the file holds.
-fn read_der(filename: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(filename)?;
-    if bytes.starts_with(b"-----BEGIN") {
-        Ok(der::pem::decode_vec(&bytes)?.1)
-    } else {
-        Ok(bytes)
+/// The --chain certificates as a source of signers' certificates.
+struct ChainCertificates(Vec<x509_cert::Certificate>);
+
+impl SignerCertificateSource for ChainCertificates {
+    fn find_signer_certificate(
+        &self,
+        _env: &CmsEnvironment,
+        sid: &SignerIdentifier,
+    ) -> certval_cms::Result<Option<x509_cert::Certificate>> {
+        Ok(self
+            .0
+            .iter()
+            .find(|cert| signer_matches(sid, cert))
+            .cloned())
     }
 }
 
 /// Reads a certificate file as DER, converting from PEM when that is what the file holds.
 ///
-/// Decoded under the `Raw` profile so the bytes that go back out are the bytes that came in:
-/// signatures are over the encoding as issued, and a re-encoding under a stricter profile is not
-/// guaranteed to reproduce it.
+/// The bytes returned are those certval read, never a re-encoding: signatures are over the encoding
+/// as issued. They are decoded and dropped, under the permissive `Raw` profile, to reject a file
+/// that is not a certificate here, where the filename is still at hand to name in the error.
 fn read_cert(filename: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(filename)?;
-    if bytes.starts_with(b"-----BEGIN") {
-        Ok(CertificateInner::<Raw>::from_pem(&bytes)?.to_der()?)
-    } else {
-        // Decoded and dropped to reject a file that is not a certificate here, where the filename
-        // is still at hand to name in the error.
-        CertificateInner::<Raw>::from_der(&bytes)?;
-        Ok(bytes)
-    }
+    let bytes =
+        get_file_as_byte_vec_pem(Path::new(filename)).map_err(|e| format!("{filename}: {e}"))?;
+    CertificateInner::<Raw>::from_der(&bytes).map_err(|e| format!("{filename}: {e}"))?;
+    Ok(bytes)
 }
