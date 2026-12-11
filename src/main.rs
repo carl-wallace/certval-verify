@@ -98,7 +98,10 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        None => env_logger::init(),
+        // Nothing is logged unless RUST_LOG asks: env_logger's own default would print every
+        // crate's errors, such as cryptoki's for each mechanism a token does not support.
+        None => env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
+            .init(),
     }
 
     if args.list_stores {
@@ -198,8 +201,8 @@ fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvir
     // --chain certificates join that source rather than going into one of their own: each source
     // builds paths among its own certificates only, so a path through a --chain certificate and a
     // store certificate is found only when both are in one, and dynamic building adds what it
-    // fetches to the one source it is given. Anything added means finding the partial paths again,
-    // over everything.
+    // fetches to the one source it is given. The source's partial paths are extended with the
+    // paths through what was added; those it already had stay as they are.
     //
     // --fetch needs that source too, even when there is nothing to put in it yet: with a store of
     // anchors alone and no --chain there would be none, and dynamic building, finding nowhere to
@@ -213,7 +216,7 @@ fn environment(args: &Args, cps: &CertificationPathSettings) -> Result<(PkiEnvir
             });
         }
         source.initialize(cps)?;
-        source.find_all_partial_paths(&pe, cps);
+        source.expand_partial_paths(&pe, cps);
         pe.set_certificate_source(source);
     }
 
@@ -239,20 +242,28 @@ async fn validate(args: &Args, target: &str) -> Result<bool> {
     // the network.
     let outcome = if args.fetch {
         let mut fetcher = HttpCertificateFetcher::new(&cps);
-        build_and_validate(&mut pe, &cps, &target_cert, StopAt::Exhausted, &mut fetcher).await
+        build_and_validate(
+            &mut pe,
+            &cps,
+            &target_cert,
+            StopAt::Exhausted,
+            &mut NoStapler,
+            &mut fetcher,
+        )
+        .await
     } else {
         build_and_validate(
             &mut pe,
             &cps,
             &target_cert,
             StopAt::Exhausted,
+            &mut NoStapler,
             &mut NoFetcher,
         )
         .await
     };
 
-    if args.fetch {
-        let summary = &outcome.summary;
+    if let (true, Some(summary)) = (args.fetch, &outcome.summary) {
         println!(
             "fetched {} URI(s) over {} pass(es), adding {} certificate(s); stopped: {:?}",
             summary.uris_requested, summary.attempts, summary.certificates_added, summary.stop
@@ -264,6 +275,9 @@ async fn validate(args: &Args, target: &str) -> Result<bool> {
     }
     if outcome.tried.is_empty() {
         println!("No candidate paths to an anchor in {}", args.store);
+        if let Some(e) = &outcome.no_paths {
+            println!("    the builder reported: {e}");
+        }
         if anchors_only && args.chain.is_empty() && !args.fetch {
             println!(
                 "{} carries anchors only; name intermediate CA certificates with --chain, or use --fetch",
